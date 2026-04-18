@@ -117,6 +117,11 @@ export default function EcoSyncRouting() {
         speed_profile: "Maintain 45kmh on >4% grades | 65kmh on flat | 55kmh descents — engine braking",
         gemini_reasoning: "EcoSync routing avoids 3 critical high-grade segments accounting for 40% of excess fuel. Load redistribution further amplifies savings by reducing drivetrain stress."
       });
+    } finally {
+      setLoadingAI(false);
+    }
+  };
+
   const [calcLoading, setCalcLoading] = useState(false);
   const [calcInput, setCalcInput] = useState({ origin: "", destination: "" });
 

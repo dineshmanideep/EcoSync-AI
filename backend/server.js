@@ -26,16 +26,31 @@ const io = new Server(httpServer, {
   cors: { origin: ["http://localhost:5173", "http://localhost:3000"], methods: ["GET", "POST"] }
 });
 
+const serviceStatus = {
+  earthEngine: false,
+  bigQuery: false,
+};
+
 // Initialize Google Services
 const startServices = async () => {
   try {
-    await initializeEarthEngine();
-    await initializeBigQuery();
-  } catch (err) {
+    serviceStatus.earthEngine = await initializeEarthEngine();
+  } catch {
+    serviceStatus.earthEngine = false;
+  }
+
+  try {
+    serviceStatus.bigQuery = await initializeBigQuery();
+  } catch {
+    serviceStatus.bigQuery = false;
+  }
+
+  if (!serviceStatus.earthEngine || !serviceStatus.bigQuery) {
     console.error("⚠️ Some Google services failed to initialize. Check .env and credentials.");
   }
+
+  return serviceStatus;
 };
-startServices();
 
 // ── Middleware ───────────────────────────────────────────────
 app.use(cors({ origin: ["http://localhost:5173", "http://localhost:3000"] }));
@@ -47,7 +62,11 @@ app.get("/health", (req, res) => {
     status: "online",
     service: "Smart Supply Chain Optimization API",
     version: "1.0.0",
-    ai_stack: ["Google Gemini 1.5 Pro", "Google Earth Engine", "Google Maps Platform", "BigQuery"],
+    ai_stack: ["Google Gen AI SDK", "Google Earth Engine", "Google Maps Platform", "BigQuery"],
+    integrations: {
+      earthEngine: serviceStatus.earthEngine,
+      bigQuery: serviceStatus.bigQuery,
+    },
     timestamp: new Date().toISOString()
   });
 });
@@ -64,7 +83,13 @@ io.on("connection", (socket) => {
   // Send initial data
   socket.emit("vehicles:update", vehicles);
   socket.emit("alerts:update",   disruptionAlerts);
-  socket.emit("system:status",   { online: true, aiEngineActive: true, ecoSyncActive: true });
+  socket.emit("system:status",   {
+    online: true,
+    aiEngineActive: true,
+    ecoSyncActive: serviceStatus.earthEngine,
+    terrainEngineActive: serviceStatus.earthEngine,
+    learningStoreActive: serviceStatus.bigQuery
+  });
 
   socket.on("request:vehicle-update", () => {
     socket.emit("vehicles:update", vehicles);
@@ -78,7 +103,7 @@ io.on("connection", (socket) => {
 // ── Real-time Data Simulation (every 10 seconds) ─────────────
 let vehicleSimState = vehicles.map(v => ({ ...v }));
 
-cron.schedule("*/10 * * * * *", () => {
+const runSimulationTick = () => {
   // Simulate vehicle movement
   vehicleSimState = vehicleSimState.map(v => {
     const nextState = {
@@ -117,20 +142,31 @@ cron.schedule("*/10 * * * * *", () => {
     timestamp: new Date().toISOString(),
     activeConnections: io.engine.clientsCount,
     aiEngineStatus: "processing",
-    ecoSyncStatus: "active",
-    learningStatus: "BigQuery sync active"
+    ecoSyncStatus: serviceStatus.earthEngine ? "active" : "degraded",
+    learningStatus: serviceStatus.bigQuery ? "BigQuery sync active" : "BigQuery unavailable (fallback mode)"
   });
-});
+};
+
+const startRealtimeSimulation = () => {
+  cron.schedule("*/10 * * * * *", runSimulationTick);
+};
 
 // ── Start Server ─────────────────────────────────────────────
-const PORT = process.env.PORT || 5000;
-httpServer.listen(PORT, () => {
-  console.log(`\n🚀 Supply Chain API running on http://localhost:${PORT}`);
-  console.log(`🧠 Gemini AI Engine: ✅ Vertex AI (Gemini 1.5 Pro)`);
-  console.log(`🌍 EcoSync Terrain: ✅ Earth Engine Active`);
-  console.log(`📊 Intelligence Store: ✅ BigQuery Connected`);
-  console.log(`📡 Socket.IO: ✅ Real-time enabled\n`);
-});
+const boot = async () => {
+  await startServices();
+  startRealtimeSimulation();
+
+  const PORT = process.env.PORT || 5000;
+  httpServer.listen(PORT, () => {
+    console.log(`\n🚀 Supply Chain API running on http://localhost:${PORT}`);
+    console.log(`🧠 Gemini AI Engine: ✅ Google Gen AI SDK`);
+    console.log(`🌍 EcoSync Terrain: ${serviceStatus.earthEngine ? "✅ Earth Engine Active" : "⚠️ Earth Engine unavailable (degraded mode)"}`);
+    console.log(`📊 Intelligence Store: ${serviceStatus.bigQuery ? "✅ BigQuery Connected" : "⚠️ BigQuery unavailable (seed/fallback mode)"}`);
+    console.log(`📡 Socket.IO: ✅ Real-time enabled\n`);
+  });
+};
+
+boot();
 
 export default app;
 

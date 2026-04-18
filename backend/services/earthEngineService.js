@@ -1,5 +1,4 @@
 import ee from '@google/earthengine';
-import { GoogleAuth } from 'google-auth-library';
 import fs from 'fs';
 import dotenv from 'dotenv';
 dotenv.config();
@@ -10,28 +9,33 @@ const privateKeyFile = process.env.GOOGLE_APPLICATION_CREDENTIALS;
 const project = process.env.EARTH_ENGINE_PROJECT;
 
 export async function initializeEarthEngine() {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve) => {
     if (privateKeyFile && fs.existsSync(privateKeyFile)) {
-      const privateKey = JSON.parse(fs.readFileSync(privateKeyFile, 'utf8'));
-      ee.data.authenticateViaServiceAccount(
-        privateKey,
-        () => {
-          ee.initialize(null, null, () => {
-            console.log('✅ Google Earth Engine Initialized');
-            resolve();
-          }, (err) => {
-            console.error('❌ Earth Engine Initialization Failed:', err);
-            reject(err);
-          });
-        },
-        (err) => {
-          console.error('❌ Earth Engine Authentication Failed:', err);
-          reject(err);
-        }
-      );
+      try {
+        const privateKey = JSON.parse(fs.readFileSync(privateKeyFile, 'utf8'));
+        ee.data.authenticateViaPrivateKey(
+          privateKey,
+          () => {
+            ee.initialize(null, null, () => {
+              console.log('✅ Google Earth Engine Initialized');
+              resolve(true);
+            }, (err) => {
+              console.error('❌ Earth Engine Initialization Failed:', err);
+              resolve(false);
+            });
+          },
+          (err) => {
+            console.error('❌ Earth Engine Authentication Failed:', err);
+            resolve(false);
+          }
+        );
+      } catch (err) {
+        console.error('❌ Earth Engine Credential Parsing Failed:', err);
+        resolve(false);
+      }
     } else {
       console.warn('⚠️ No credentials for Earth Engine found. Terrain analysis will be restricted.');
-      resolve(); // Proceed anyway, though calls will fail if not authenticated
+      resolve(false);
     }
   });
 }

@@ -7,10 +7,39 @@ const project = process.env.GOOGLE_CLOUD_PROJECT || process.env.EARTH_ENGINE_PRO
 const bigquery = new BigQuery({ project });
 
 const DATASET_ID = 'supply_chain_optimization';
+const DATASET_LOCATION = process.env.BIGQUERY_LOCATION || 'US';
+const ENABLE_BIGQUERY_SEEDING = process.env.BIGQUERY_ENABLE_SEEDING === 'true';
+const ENABLE_BIGQUERY_STREAMING = process.env.BIGQUERY_ENABLE_STREAMING === 'true';
 const TRAVEL_LOGS_TABLE = 'travel_logs';
 const VEHICLES_TABLE = 'vehicles';
 const SHIPMENTS_TABLE = 'shipments';
 const ALERTS_TABLE = 'alerts';
+
+let isBigQueryReady = false;
+let telemetryDisabledNoticeShown = false;
+let lastTelemetryErrorLogAt = 0;
+
+function shouldLogTelemetryError() {
+  const now = Date.now();
+  if (now - lastTelemetryErrorLogAt > 30000) {
+    lastTelemetryErrorLogAt = now;
+    return true;
+  }
+  return false;
+}
+
+function cloneSeedRecords(records) {
+  return records.map(record => ({ ...record }));
+}
+
+function isStreamingInsertBlocked(err) {
+  const message = err?.message || String(err);
+  return message.includes('Streaming insert is not allowed in the free tier');
+}
+
+export function getBigQueryStatus() {
+  return isBigQueryReady;
+}
 
 /**
  * Robust initialization of the BigQuery Intelligence Store.
@@ -18,7 +47,7 @@ const ALERTS_TABLE = 'alerts';
  */
 export async function initializeBigQuery() {
   try {
-    const [dataset] = await bigquery.createDataset(DATASET_ID, { location: 'US' }).catch(err => {
+    const [dataset] = await bigquery.createDataset(DATASET_ID, { location: DATASET_LOCATION }).catch(err => {
       if (err.code === 409) return [bigquery.dataset(DATASET_ID)];
       throw err;
     });
@@ -34,7 +63,7 @@ export async function initializeBigQuery() {
       { name: 'speed_kmh', type: 'FLOAT' },
       { name: 'slope_grade', type: 'FLOAT' }
     ];
-    await createTableIfMissing(dataset, TRAVEL_LOGS_TABLE, travelLogsSchema);
+    const travelLogsReady = await createTableIfMissing(dataset, TRAVEL_LOGS_TABLE, travelLogsSchema);
 
     // 2. Vehicles Table
     const vehiclesSchema = [
@@ -48,7 +77,7 @@ export async function initializeBigQuery() {
       { name: 'driver', type: 'STRING' },
       { name: 'load', type: 'INTEGER' }
     ];
-    await createTableIfMissing(dataset, VEHICLES_TABLE, vehiclesSchema, seed.vehicles);
+    const vehiclesReady = await createTableIfMissing(dataset, VEHICLES_TABLE, vehiclesSchema, seed.vehicles);
 
     // 3. Shipments Table
     const shipmentsSchema = [
@@ -60,11 +89,22 @@ export async function initializeBigQuery() {
       { name: 'weight', type: 'INTEGER' },
       { name: 'vehicle', type: 'STRING' }
     ];
-    await createTableIfMissing(dataset, SHIPMENTS_TABLE, shipmentsSchema, seed.shipments);
+    const shipmentsReady = await createTableIfMissing(dataset, SHIPMENTS_TABLE, shipmentsSchema, seed.shipments);
 
-    console.log('✅ BigQuery Intelligence Store Fully Synchronized');
+    isBigQueryReady = travelLogsReady && vehiclesReady && shipmentsReady;
+
+    if (isBigQueryReady) {
+      telemetryDisabledNoticeShown = false;
+      console.log('✅ BigQuery Intelligence Store Fully Synchronized');
+    } else {
+      console.warn('⚠️ BigQuery initialized in degraded mode. Falling back to seed data when needed.');
+    }
+
+    return isBigQueryReady;
   } catch (error) {
-    console.error('❌ BigQuery Intelligence Store Error:', error);
+    isBigQueryReady = false;
+    console.error('❌ BigQuery Intelligence Store Error:', error?.message || error);
+    return false;
   }
 }
 
@@ -75,15 +115,25 @@ async function createTableIfMissing(dataset, tableName, schema, seedData = null)
       throw err;
     });
 
-    if (seedData) {
+    if (seedData && ENABLE_BIGQUERY_SEEDING) {
       const [rows] = await table.getRows({ maxResults: 1 });
       if (rows.length === 0) {
         console.log(`🌱 Seeding BigQuery table: ${tableName}`);
-        await table.insert(seedData);
+        try {
+          await table.insert(seedData);
+        } catch (err) {
+          if (isStreamingInsertBlocked(err)) {
+            console.warn(`⚠️ Skipping seed for ${tableName}: streaming inserts are disabled or unsupported in this project tier.`);
+          } else {
+            throw err;
+          }
+        }
       }
     }
+    return true;
   } catch (err) {
-    console.error(`Error creating table ${tableName}:`, err);
+    console.error(`Error creating table ${tableName}: ${err?.message || err}`);
+    return false;
   }
 }
 
@@ -92,26 +142,80 @@ async function createTableIfMissing(dataset, tableName, schema, seedData = null)
  */
 
 export async function logTelemetry(data) {
+  if (!ENABLE_BIGQUERY_STREAMING) {
+    return;
+  }
+
+  if (!isBigQueryReady) {
+    if (!telemetryDisabledNoticeShown) {
+      console.warn('⚠️ BigQuery telemetry is disabled because the dataset is unavailable. Running in local fallback mode.');
+      telemetryDisabledNoticeShown = true;
+    }
+    return;
+  }
+
   try {
     await bigquery.dataset(DATASET_ID).table(TRAVEL_LOGS_TABLE).insert([data]);
   } catch (err) {
-    console.warn('BigQuery stream error (likely quota/auth):', err.message);
+    const message = err?.message || String(err);
+
+    if (message.includes('Not found: Dataset')) {
+      isBigQueryReady = false;
+      if (!telemetryDisabledNoticeShown) {
+        console.warn('⚠️ BigQuery dataset not found at runtime. Disabling telemetry writes for this process.');
+        telemetryDisabledNoticeShown = true;
+      }
+      return;
+    }
+
+    if (isStreamingInsertBlocked(err)) {
+      isBigQueryReady = false;
+      if (!telemetryDisabledNoticeShown) {
+        console.warn('⚠️ BigQuery streaming inserts are not supported in this project tier. Disabling telemetry writes for this process.');
+        telemetryDisabledNoticeShown = true;
+      }
+      return;
+    }
+
+    if (shouldLogTelemetryError()) {
+      console.warn('BigQuery stream error (likely quota/auth):', message);
+    }
   }
 }
 
 export async function getAllVehicles() {
+  if (!isBigQueryReady) {
+    return cloneSeedRecords(seed.vehicles);
+  }
+
   const query = `SELECT * FROM \`${project}.${DATASET_ID}.${VEHICLES_TABLE}\``;
-  const [rows] = await bigquery.query({ query });
-  return rows;
+  try {
+    const [rows] = await bigquery.query({ query });
+    return rows.length ? rows : cloneSeedRecords(seed.vehicles);
+  } catch {
+    return cloneSeedRecords(seed.vehicles);
+  }
 }
 
 export async function getAllShipments() {
+  if (!isBigQueryReady) {
+    return cloneSeedRecords(seed.shipments);
+  }
+
   const query = `SELECT * FROM \`${project}.${DATASET_ID}.${SHIPMENTS_TABLE}\``;
-  const [rows] = await bigquery.query({ query });
-  return rows;
+  try {
+    const [rows] = await bigquery.query({ query });
+    return rows.length ? rows : cloneSeedRecords(seed.shipments);
+  } catch {
+    return cloneSeedRecords(seed.shipments);
+  }
 }
 
 export async function getLatestTelemetry() {
+  if (!isBigQueryReady) {
+    return [];
+  }
+
   const query = `
     SELECT * FROM \`${project}.${DATASET_ID}.${TRAVEL_LOGS_TABLE}\`
     QUALIFY ROW_NUMBER() OVER (PARTITION BY vehicle_id ORDER BY timestamp DESC) = 1
@@ -125,6 +229,14 @@ export async function getLatestTelemetry() {
 }
 
 export async function getAggregatedKPIs() {
+  if (!isBigQueryReady) {
+    return {
+      route_efficiency: 0,
+      avg_fuel_level: null,
+      active_vehicles: seed.vehicles.length
+    };
+  }
+
   const query = `
     SELECT 
       AVG(CASE WHEN speed_kmh > 0 THEN 1 ELSE 0 END) * 100 as route_efficiency,
@@ -142,6 +254,10 @@ export async function getAggregatedKPIs() {
 }
 
 export async function getHistoricalPerformance() {
+  if (!isBigQueryReady) {
+    return [];
+  }
+
   const query = `
     SELECT 
       FORMAT_TIMESTAMP('%W', timestamp) as week,

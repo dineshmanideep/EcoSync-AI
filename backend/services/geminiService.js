@@ -1,23 +1,58 @@
-import { VertexAI } from '@google-cloud/vertexai';
+import { GoogleGenAI } from '@google/genai';
 import dotenv from 'dotenv';
 dotenv.config();
 
 const project = process.env.GOOGLE_CLOUD_PROJECT || process.env.EARTH_ENGINE_PROJECT;
 const location = process.env.GOOGLE_CLOUD_LOCATION || 'us-central1';
+const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+const useApiKey = Boolean(apiKey);
+const model = process.env.GEMINI_MODEL || (useApiKey ? 'gemini-2.5-flash' : 'gemini-1.5-pro-002');
 
-// Initialize Vertex AI
-const vertex_ai = new VertexAI({ project: project, location: location });
-const model = 'gemini-1.5-pro-002';
+const genAI = useApiKey
+  ? new GoogleGenAI({ apiKey })
+  : new GoogleGenAI({ vertexai: true, project, location, apiVersion: 'v1' });
 
-const generativeModel = vertex_ai.getGenerativeModel({
-  model: model,
-  generationConfig: {
-    maxOutputTokens: 2048,
-    temperature: 0.2,
-    topP: 0.8,
-    responseMimeType: 'application/json',
-  },
-});
+const generationConfig = {
+  maxOutputTokens: 2048,
+  temperature: 0.2,
+  topP: 0.8,
+};
+
+async function generateGeminiText(prompt, expectJson = false) {
+  const response = await genAI.models.generateContent({
+    model,
+    contents: prompt,
+    config: {
+      ...generationConfig,
+      ...(expectJson ? { responseMimeType: 'application/json' } : {}),
+    },
+  });
+
+  return (response?.text || '').trim();
+}
+
+function parseJsonResponse(responseText) {
+  const normalized = responseText
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```$/i, '')
+    .trim();
+
+  try {
+    return JSON.parse(normalized);
+  } catch {
+    const matchedJson = normalized.match(/\{[\s\S]*\}|\[[\s\S]*\]/);
+    if (matchedJson?.[0]) {
+      return JSON.parse(matchedJson[0]);
+    }
+    throw new Error('Gemini did not return valid JSON');
+  }
+}
+
+async function generateGeminiJson(prompt) {
+  const text = await generateGeminiText(prompt, true);
+  return parseJsonResponse(text);
+}
 
 const SYSTEM_CONTEXT = `You are an expert AI supply chain optimization engine integrated into a 
 real-time logistics intelligence platform. You analyze data from vehicles, shipments, weather, 
@@ -58,13 +93,7 @@ Analyze this disruption and respond with a JSON object containing:
   "predicted_cost_impact": number,
   "reasoning": "string"
 }`;
-
-    const resp = await generativeModel.generateContent({
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-    });
-
-    const responseText = resp.response.candidates[0].content.parts[0].text;
-    return JSON.parse(responseText);
+    return await generateGeminiJson(prompt);
   } catch (error) {
     console.error("Gemini disruption analysis error:", error);
     throw error; // No more mock fallbacks
@@ -103,13 +132,7 @@ Perform a comprehensive 48-hour risk forecast. Return JSON:
   "forecast_confidence": number,
   "gemini_insights": "string"
 }`;
-
-    const resp = await generativeModel.generateContent({
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-    });
-
-    const responseText = resp.response.candidates[0].content.parts[0].text;
-    return JSON.parse(responseText);
+    return await generateGeminiJson(prompt);
   } catch (error) {
     console.error("Gemini risk prediction error:", error);
     throw error;
@@ -155,13 +178,7 @@ Analyze the terrain and optimize for eco-efficiency. Return JSON:
   "eco_rating": "A+|A|B|C|D",
   "gemini_reasoning": "string"
 }`;
-
-    const resp = await generativeModel.generateContent({
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-    });
-
-    const responseText = resp.response.candidates[0].content.parts[0].text;
-    return JSON.parse(responseText);
+    return await generateGeminiJson(prompt);
   } catch (error) {
     console.error("Gemini eco-route error:", error);
     throw error;
@@ -180,12 +197,7 @@ Current supply chain context:
 User query: ${userMessage}
 
 Provide a helpful, data-driven response. Be specific and actionable.`;
-
-    const resp = await generativeModel.generateContent({
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-    });
-
-    return resp.response.candidates[0].content.parts[0].text;
+    return await generateGeminiText(prompt);
   } catch (error) {
     console.error("Gemini chat error:", error);
     throw error;
